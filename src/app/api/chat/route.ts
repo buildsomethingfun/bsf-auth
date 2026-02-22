@@ -60,7 +60,7 @@ export async function POST(req: Request) {
   }
 
   const result = streamText({
-    model: google("gemini-2.5-pro-preview-06-05"),
+    model: google("gemini-2.5-pro"),
     system: SYSTEM_PROMPT,
     messages: await convertToModelMessages(messages),
     tools,
