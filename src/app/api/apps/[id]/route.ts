@@ -1,23 +1,17 @@
-import { db } from "@/lib/db";
-import { apps } from "@/lib/schema";
-import { eq } from "drizzle-orm";
+import { getUserId, getOwnedApp, unauthorized, notFound } from "@/lib/auth";
 import { NextResponse } from "next/server";
 
 // GET /api/apps/:id — app details + files
 export async function GET(
-  _req: Request,
+  req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const userId = getUserId(req);
+  if (!userId) return unauthorized();
+
   const { id } = await params;
-
-  const [app] = await db
-    .select()
-    .from(apps)
-    .where(eq(apps.id, id));
-
-  if (!app) {
-    return NextResponse.json({ error: "App not found" }, { status: 404 });
-  }
+  const app = await getOwnedApp(id, userId);
+  if (!app) return notFound();
 
   return NextResponse.json({
     ...app,

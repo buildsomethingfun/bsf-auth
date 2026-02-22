@@ -35,7 +35,7 @@ export default function TestUI() {
 
   async function fetchFiles(id: string) {
     try {
-      const res = await fetch(`/api/apps/${id}`);
+      const res = await fetch(`/api/apps/${id}`, { headers: { "X-User-Id": "dev-user" } });
       if (res.ok) {
         const data = await res.json();
         if (data.files) {
@@ -224,7 +224,7 @@ export default function TestUI() {
           {appId && (
             <button
               onClick={async () => {
-                const res = await fetch(`/api/apps/${appId}/deploy`, { method: "POST" });
+                const res = await fetch(`/api/apps/${appId}/deploy`, { method: "POST", headers: { "X-User-Id": "dev-user" } });
                 const data = await res.json();
                 if (data.url) {
                   window.open(data.url, "_blank");

@@ -4,29 +4,33 @@ import { db } from "@/lib/db";
 import { apps, chatMessages } from "@/lib/schema";
 import { createTools } from "@/lib/tools";
 import { SYSTEM_PROMPT } from "@/lib/prompts";
-import { eq } from "drizzle-orm";
+import { getUserId, getOwnedApp, unauthorized, notFound } from "@/lib/auth";
+import { checkChatLimit } from "@/lib/ratelimit";
 import { randomUUID } from "crypto";
 
 export async function POST(req: Request) {
+  const userId = getUserId(req);
+  if (!userId) return unauthorized();
+
+  const rl = await checkChatLimit(userId);
+  if (rl.limited) return rl.response;
+
   const body = await req.json();
   const messages: UIMessage[] = body.messages;
 
-  // Get appId/userId from headers or body
+  // Get appId from headers or body
   const appId = req.headers.get("X-App-Id") || body.appId;
-  const userId = req.headers.get("X-User-Id") || body.userId || "dev-user";
 
-  // Ensure app exists, create if needed
+  // Ensure app exists and is owned by user
   let appRecord: { id: string } | undefined;
   if (appId) {
-    const [existing] = await db
-      .select({ id: apps.id })
-      .from(apps)
-      .where(eq(apps.id, appId));
-    appRecord = existing;
+    const owned = await getOwnedApp(appId, userId);
+    if (!owned) return notFound();
+    appRecord = { id: owned.id };
   }
 
   if (!appRecord) {
-    const newId = appId || randomUUID();
+    const newId = randomUUID();
     await db.insert(apps).values({
       id: newId,
       userId,

@@ -12,6 +12,8 @@
     "@ai-sdk/google": "^3.0.30",
     "@ai-sdk/react": "^3.0.99",
     "@libsql/client": "^0.17.0",
+    "@upstash/ratelimit": "^2.0.8",
+    "@upstash/redis": "^1.36.2",
     "ai": "^6.0.97",
     "drizzle-orm": "^0.45.1",
     "jose": "^6.1.3",

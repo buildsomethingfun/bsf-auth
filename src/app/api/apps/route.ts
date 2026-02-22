@@ -1,18 +1,22 @@
 import { db } from "@/lib/db";
 import { apps } from "@/lib/schema";
+import { getUserId, unauthorized } from "@/lib/auth";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { NextResponse } from "next/server";
 
 // POST /api/apps — create app
 export async function POST(req: Request) {
+  const userId = getUserId(req);
+  if (!userId) return unauthorized();
+
   try {
-    const { name, userId } = await req.json();
+    const { name } = await req.json();
     const id = randomUUID();
 
     await db.insert(apps).values({
       id,
-      userId: userId || "dev-user",
+      userId,
       name: name || "Untitled App",
       files: JSON.stringify({}),
     });
@@ -29,7 +33,8 @@ export async function POST(req: Request) {
 
 // GET /api/apps — list user's apps
 export async function GET(req: Request) {
-  const userId = req.headers.get("X-User-Id") || "dev-user";
+  const userId = getUserId(req);
+  if (!userId) return unauthorized();
 
   const results = await db
     .select({
