@@ -79,6 +79,7 @@ A platform where users describe apps in natural language via chat. The AI (Gemin
 | Database | Turso (libSQL) + Drizzle ORM |
 | Deploy target | Cloudflare Workers with Assets + D1 |
 | Auth | Solana wallet signature (`tweetnacl`) + JWT (`jose`) |
+| Rate limiting | Upstash Redis (`@upstash/ratelimit`) |
 | Language | TypeScript |
 | Package manager | pnpm |
 
@@ -271,6 +272,41 @@ Temporary HTML page at `/` for development/testing until lounah's mobile fronten
 - File preview panel (shows generated files with syntax highlighting)
 - Deploy button → shows deployed URL (tappable)
 - Uses `useChat()` from `@ai-sdk/react` for streaming
+
+## Security & Validation
+
+### Ownership checks
+Every `/api/apps/:id/*`, `/api/chat`, and `/api/preview/:id` handler must verify `apps.user_id === jwt.sub`. Return 404 on mismatch (not 403, to avoid leaking app existence).
+
+### Dev auth gate
+Until Solana wallet auth is built, all mutating routes are gated behind `X-Dev-Key` header check. In dev mode, `X-Dev-Key` maps to a fixed `dev_user_id` — all ownership checks use this identity consistently. This ensures authorization logic works identically in dev and production.
+
+### File validation (tools.ts)
+- `filePath`: regex validation — alphanumeric + dots, dashes, slashes only. No `../` traversal.
+- Max file size: 500KB per file
+- Max files per app: 20
+- Max total project size: 5MB
+
+### Rate limiting
+Uses Upstash Redis (`@upstash/ratelimit`) for reliable serverless rate limiting:
+- `/api/chat`: 20 req/min per user
+- `/api/apps/:id/deploy`: 5 req/min per user
+
+### Deploy guards (cf-deploy.ts)
+- **Atomic lock:** `UPDATE apps SET status='deploying' WHERE id=? AND status != 'deploying'` — check affected rows === 1, reject if already deploying.
+- **Error handling:** Wrap each CF API step in try/catch, log which step failed, don't mark `status=deployed` on partial failure.
+
+### Database indexes (schema.ts)
+- Index on `apps.user_id`
+- Index on `chat_messages.app_id`
+
+## Known Limitations (post-hackathon)
+
+- Auth lacks nonce/challenge-response (replay risk in production)
+- No deploy state machine or rollback
+- No audit logging
+- No deployments history table
+- `schema.sql` runs destructive SQL by design (user's own isolated D1 DB)
 
 ## Implementation Order
 
