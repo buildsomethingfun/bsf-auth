@@ -6,17 +6,25 @@ import { NextResponse } from "next/server";
 
 // POST /api/apps — create app
 export async function POST(req: Request) {
-  const { name, userId } = await req.json();
-  const id = randomUUID();
+  try {
+    const { name, userId } = await req.json();
+    const id = randomUUID();
 
-  await db.insert(apps).values({
-    id,
-    userId: userId || "dev-user",
-    name: name || "Untitled App",
-    files: JSON.stringify({}),
-  });
+    await db.insert(apps).values({
+      id,
+      userId: userId || "dev-user",
+      name: name || "Untitled App",
+      files: JSON.stringify({}),
+    });
 
-  return NextResponse.json({ id });
+    return NextResponse.json({ id });
+  } catch (err) {
+    console.error("[POST /api/apps] error:", err);
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Unknown error" },
+      { status: 500 },
+    );
+  }
 }
 
 // GET /api/apps — list user's apps

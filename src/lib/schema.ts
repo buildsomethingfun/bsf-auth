@@ -9,9 +9,7 @@ export const users = sqliteTable("users", {
 
 export const apps = sqliteTable("apps", {
   id: text("id").primaryKey(),
-  userId: text("user_id")
-    .notNull()
-    .references(() => users.id),
+  userId: text("user_id").notNull(),
   name: text("name").notNull(),
   status: text("status").default("draft"), // draft | deployed
   cfScriptName: text("cf_script_name"),

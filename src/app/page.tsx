@@ -11,13 +11,22 @@ export default function TestUI() {
   const [input, setInput] = useState("");
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  const appIdRef = useRef(appId);
+  appIdRef.current = appId;
+
   const chat = useChat({
     transport: new DefaultChatTransport({
       api: "/api/chat",
       headers: appId ? { "X-App-Id": appId, "X-User-Id": "dev-user" } : { "X-User-Id": "dev-user" },
+      fetch: async (url, init) => {
+        const res = await fetch(url, init);
+        const id = res.headers.get("X-App-Id");
+        if (id && !appIdRef.current) setAppId(id);
+        return res;
+      },
     }),
     onFinish: () => {
-      if (appId) fetchFiles(appId);
+      if (appIdRef.current) fetchFiles(appIdRef.current);
     },
   });
 
