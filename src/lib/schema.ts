@@ -15,6 +15,9 @@ export const apps = sqliteTable("apps", {
   cfScriptName: text("cf_script_name"),
   cfD1Id: text("cf_d1_id"),
   deployedUrl: text("deployed_url"),
+  cfDevScriptName: text("cf_dev_script_name"),
+  cfDevD1Id: text("cf_dev_d1_id"),
+  devUrl: text("dev_url"),
   files: text("files"), // JSON: { "index.html": "...", "worker.js": "..." }
   createdAt: integer("created_at").default(sql`(unixepoch())`),
   updatedAt: integer("updated_at").default(sql`(unixepoch())`),

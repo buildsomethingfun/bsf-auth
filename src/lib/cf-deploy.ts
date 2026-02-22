@@ -1,7 +1,8 @@
-import { createHash } from "crypto";
 import { db } from "./db";
 import { apps } from "./schema";
 import { eq, and, ne } from "drizzle-orm";
+import { WORKER_AUTH_MIDDLEWARE } from "./worker-auth-middleware";
+import { BSF_AUTH_SDK } from "./bsf-auth-sdk";
 
 const CF_API = "https://api.cloudflare.com/client/v4";
 
@@ -16,13 +17,6 @@ function accountUrl(path: string) {
   return `${CF_API}/accounts/${process.env.CF_ACCOUNT_ID}${path}`;
 }
 
-function fileHash(content: string): string {
-  const hash = createHash("sha256")
-    .update(process.env.CF_ACCOUNT_ID + content)
-    .digest("hex");
-  return hash.slice(0, 32);
-}
-
 type AppFiles = Record<string, string>;
 
 type DeployResult = {
@@ -33,7 +27,8 @@ type DeployResult = {
 
 /**
  * Deploy an app to Cloudflare Workers + D1.
- * Full flow per README spec.
+ * Files are embedded directly in the worker script (no CF Assets).
+ * This ensures the worker controls content-type headers.
  */
 export async function deployApp(
   appId: string,
@@ -42,15 +37,6 @@ export async function deployApp(
   existingScriptName: string | null,
 ): Promise<DeployResult> {
   const scriptName = existingScriptName || `bsf-app-${appId.slice(0, 8)}`;
-
-  // Separate worker script from static assets
-  const workerCode = appFiles["worker.js"] || generateDefaultWorker();
-  const assetFiles: AppFiles = {};
-  for (const [path, content] of Object.entries(appFiles)) {
-    if (path !== "worker.js" && path !== "schema.sql") {
-      assetFiles[path] = content;
-    }
-  }
 
   // Step 1: Create D1 database (if needed)
   let d1Id = existingCfD1Id;
@@ -64,14 +50,11 @@ export async function deployApp(
     await runD1Query(d1Id, schemaSql);
   }
 
-  // Step 3: Upload assets (if any)
-  let assetsJwt: string | null = null;
-  if (Object.keys(assetFiles).length > 0) {
-    assetsJwt = await uploadAssets(scriptName, assetFiles);
-  }
+  // Step 3: Build worker with all files embedded inline
+  const workerCode = buildInlineWorker(appFiles, d1Id);
 
-  // Step 4: Deploy Worker script with bindings
-  await deployWorkerScript(scriptName, workerCode, d1Id, assetsJwt);
+  // Step 4: Deploy Worker script with D1 binding only (no Assets)
+  await deployWorkerScript(scriptName, workerCode, d1Id);
 
   // Step 5: Enable workers.dev subdomain
   await enableWorkersDevSubdomain(scriptName);
@@ -83,12 +66,62 @@ export async function deployApp(
   return { url, d1Id, scriptName };
 }
 
-function generateDefaultWorker(): string {
-  return `export default {
-  async fetch(request, env) {
-    return env.ASSETS.fetch(request);
-  },
-};`;
+/**
+ * Build a worker script with all files embedded as a lookup map.
+ * The worker serves files with correct Content-Type based on extension.
+ * If a worker.js file is present, it handles /api/* routes with D1 access.
+ * Auth middleware is always injected: /api/auth/* routes + AUTH_USER resolution.
+ */
+function buildInlineWorker(files: AppFiles, _d1Id?: string): string {
+  // Separate worker.js (user backend) from static files
+  const userWorkerCode = files["worker.js"] || files["/worker.js"];
+  const staticFiles: AppFiles = {};
+  for (const [path, content] of Object.entries(files)) {
+    if (path !== "worker.js" && path !== "/worker.js" && path !== "schema.sql") {
+      const key = path.startsWith("/") ? path : `/${path}`;
+      // Inject auth SDK into index.html
+      if (key === "/index.html") {
+        const sdkScript = `<script>${BSF_AUTH_SDK}</script>`;
+        const injected = content.replace(
+          /<\/head>/i,
+          `${sdkScript}\n</head>`,
+        );
+        staticFiles[key] = injected.includes(sdkScript) ? injected : sdkScript + content;
+      } else {
+        staticFiles[key] = content;
+      }
+    }
+  }
+
+  const entries: string[] = [];
+  for (const [key, content] of Object.entries(staticFiles)) {
+    entries.push(`${JSON.stringify(key)}:${JSON.stringify(content)}`);
+  }
+  const filesMap = `const F={${entries.join(",")}};`;
+
+  const mimeMap = `const M={'.html':'text/html;charset=utf-8','.css':'text/css;charset=utf-8','.js':'text/javascript;charset=utf-8','.json':'application/json;charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.jpg':'image/jpeg','.gif':'image/gif','.ico':'image/x-icon','.woff':'font/woff','.woff2':'font/woff2','.txt':'text/plain;charset=utf-8','.xml':'text/xml;charset=utf-8'};`;
+
+  const mimeHelper = `function mt(p){const i=p.lastIndexOf('.');return i>0?M[p.slice(i)]||'application/octet-stream':'text/html;charset=utf-8';}`;
+
+  const staticHandler = `function serveStatic(r){const u=new URL(r.url);let p=u.pathname;if(p==='/')p='/index.html';let c=F[p];if(!c&&!p.includes('.')){c=F[p+'.html']||F[p+'/index.html'];if(c)p=p.includes('.')?p:p+'.html';}if(c===undefined)return null;return new Response(c,{headers:{'content-type':mt(p),'x-bsf-worker':'1','access-control-allow-origin':'*'}});}`;
+
+  // Auth middleware is always present
+  const authMiddleware = WORKER_AUTH_MIDDLEWARE;
+
+  let mainHandler: string;
+  if (userWorkerCode) {
+    // Embed user worker code and route /api/auth/* to auth middleware,
+    // resolve AUTH_USER on /api/*, then pass to user code
+    mainHandler = `
+const userModule=(()=>{${userWorkerCode.replace(/export\s+default\s*/, 'return ')}})();
+export default{async fetch(r,e){const u=new URL(r.url);if(r.method==='OPTIONS')return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'*','access-control-allow-headers':'*'}});if(u.pathname.startsWith('/api/auth/')){const authRes=await handleAuthRoute(r,e);if(authRes)return authRes;}if(u.pathname.startsWith('/api/')){e.AUTH_USER=await resolveAuthUser(r,e);try{const res=await userModule.fetch(r,e);const h=new Headers(res.headers);h.set('access-control-allow-origin','*');return new Response(res.body,{status:res.status,headers:h});}catch(err){return new Response(JSON.stringify({error:String(err)}),{status:500,headers:{'content-type':'application/json','access-control-allow-origin':'*'}});}}const s=serveStatic(r);if(s)return s;return new Response('Not Found',{status:404,headers:{'content-type':'text/plain'}});}};`;
+  } else {
+    // No user backend — auth routes still work for frontend-only apps that use auth
+    mainHandler = `
+export default{async fetch(r,e){const u=new URL(r.url);if(r.method==='OPTIONS')return new Response(null,{headers:{'access-control-allow-origin':'*','access-control-allow-methods':'*','access-control-allow-headers':'*'}});if(u.pathname.startsWith('/api/auth/')){const authRes=await handleAuthRoute(r,e);if(authRes)return authRes;}const s=serveStatic(r);if(s)return s;return new Response('Not Found',{status:404,headers:{'content-type':'text/plain'}});}};`;
+  }
+
+  return `${filesMap}\n${mimeMap}\n${mimeHelper}\n${staticHandler}\n${authMiddleware}\n${mainHandler}`;
 }
 
 async function createD1Database(name: string): Promise<string> {
@@ -117,89 +150,12 @@ async function runD1Query(d1Id: string, sql: string): Promise<void> {
   }
 }
 
-async function uploadAssets(
-  scriptName: string,
-  files: AppFiles,
-): Promise<string> {
-  // Step 1: Build manifest
-  const manifest: Record<string, { hash: string; size: number }> = {};
-  for (const [path, content] of Object.entries(files)) {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-    manifest[normalizedPath] = {
-      hash: fileHash(content),
-      size: Buffer.byteLength(content, "utf-8"),
-    };
-  }
-
-  // Step 2: Start upload session
-  const sessionRes = await fetch(
-    accountUrl(`/workers/scripts/${scriptName}/assets-upload-session`),
-    {
-      method: "POST",
-      headers: cfHeaders(),
-      body: JSON.stringify({ manifest }),
-    },
-  );
-  const sessionData = await sessionRes.json();
-  if (!sessionData.success) {
-    throw new Error(`Asset session failed: ${JSON.stringify(sessionData.errors)}`);
-  }
-
-  const uploadJwt: string = sessionData.result.jwt;
-  const buckets: string[][] = sessionData.result.buckets || [];
-
-  // Step 3: Upload files in buckets
-  // Each bucket is an array of hashes that need to be uploaded
-  const hashToFile = new Map<string, { path: string; content: string }>();
-  for (const [path, content] of Object.entries(files)) {
-    const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-    hashToFile.set(fileHash(content), { path: normalizedPath, content });
-  }
-
-  let completionJwt = uploadJwt;
-
-  for (const bucket of buckets) {
-    if (bucket.length === 0) continue;
-
-    const formData = new FormData();
-    for (const hash of bucket) {
-      const file = hashToFile.get(hash);
-      if (file) {
-        const base64Content = Buffer.from(file.content, "utf-8").toString("base64");
-        formData.append(hash, new Blob([base64Content]), hash);
-      }
-    }
-
-    const uploadRes = await fetch(
-      accountUrl("/workers/assets/upload?base64=true"),
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${completionJwt}`,
-        },
-        body: formData,
-      },
-    );
-    const uploadData = await uploadRes.json();
-    if (!uploadData.success) {
-      throw new Error(`Asset upload failed: ${JSON.stringify(uploadData.errors)}`);
-    }
-    // Each upload returns a new JWT for the next step
-    if (uploadData.result?.jwt) {
-      completionJwt = uploadData.result.jwt;
-    }
-  }
-
-  return completionJwt;
-}
-
 async function deployWorkerScript(
   scriptName: string,
   workerCode: string,
   d1Id: string,
-  assetsJwt: string | null,
 ): Promise<void> {
-  const metadata: Record<string, unknown> = {
+  const metadata = {
     main_module: "worker.js",
     bindings: [
       { type: "d1", name: "DB", id: d1Id },
@@ -207,14 +163,6 @@ async function deployWorkerScript(
     compatibility_date: "2024-12-01",
     compatibility_flags: ["nodejs_compat"],
   };
-
-  if (assetsJwt) {
-    metadata.assets = { jwt: assetsJwt };
-    (metadata.bindings as Array<Record<string, string>>).push({
-      type: "assets",
-      name: "ASSETS",
-    });
-  }
 
   const formData = new FormData();
   formData.append(
@@ -268,6 +216,50 @@ async function getWorkersSubdomain(): Promise<string> {
     throw new Error(`Get subdomain failed: ${JSON.stringify(data.errors)}`);
   }
   return data.result.subdomain;
+}
+
+/**
+ * Deploy an app to a staging Worker + D1.
+ * Uses "-dev" suffix for both script name and D1 database.
+ * Skips the deploy lock — staging deploys are fire-and-forget.
+ */
+export async function deployStagingApp(
+  appId: string,
+  appFiles: AppFiles,
+  existingDevD1Id: string | null,
+  existingDevScriptName: string | null,
+): Promise<DeployResult> {
+  const scriptName = existingDevScriptName || `bsf-app-${appId.slice(0, 8)}-dev`;
+
+  let d1Id = existingDevD1Id;
+  if (!d1Id) {
+    d1Id = await createD1Database(`${scriptName}`);
+  }
+
+  const schemaSql = appFiles["schema.sql"];
+  if (schemaSql) {
+    await runD1Query(d1Id, schemaSql);
+  }
+
+  const workerCode = buildInlineWorker(appFiles, d1Id);
+  await deployWorkerScript(scriptName, workerCode, d1Id);
+  await enableWorkersDevSubdomain(scriptName);
+
+  const subdomain = await getWorkersSubdomain();
+  const url = `https://${scriptName}.${subdomain}.workers.dev`;
+
+  // Save staging info to DB
+  await db
+    .update(apps)
+    .set({
+      cfDevScriptName: scriptName,
+      cfDevD1Id: d1Id,
+      devUrl: url,
+      updatedAt: Math.floor(Date.now() / 1000),
+    })
+    .where(eq(apps.id, appId));
+
+  return { url, d1Id, scriptName };
 }
 
 /**
